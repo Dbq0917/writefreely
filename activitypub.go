@@ -51,6 +51,8 @@ const (
 var (
 	apCollectionPostIRIRegex = regexp.MustCompile("/api/collections/([a-z0-9\\-]+)/posts/([a-z0-9\\-]+)$")
 	apDraftPostIRIRegex      = regexp.MustCompile("/api/posts/([a-z0-9\\-]+)$")
+
+	activityPubHTTPClient = activityPubClient()
 )
 
 var instanceColl *Collection
@@ -759,10 +761,14 @@ func handleFetchCollectionInbox(app *App, w http.ResponseWriter, r *http.Request
 }
 
 func makeActivityPost(hostName string, p *activitystreams.Person, url string, m interface{}) error {
+	return makeActivityPostSigned(hostName, p.PublicKey.ID, p.GetPrivKey(), url, m)
+}
+
+func makeActivityPostSigned(hostName, keyID string, privateKey []byte, url string, m interface{}) error {
 	if url == "" {
-        log.Error("Target POST URL is empty! Person: %+v, Activity: %+v", p, m)
-        return fmt.Errorf("target POST URL is empty")
-    }
+		log.Error("Target POST URL is empty! Key: %s, Activity: %+v", keyID, m)
+		return fmt.Errorf("target POST URL is empty")
+	}
 
 	log.Info("POST %s", url)
 	b, err := json.Marshal(m)
@@ -778,11 +784,11 @@ func makeActivityPost(hostName string, p *activitystreams.Person, url string, m 
 	r.Header.Add("Digest", "SHA-256="+base64.StdEncoding.EncodeToString(h.Sum(nil)))
 
 	// Sign using the 'Signature' header
-	privKey, err := activitypub.DecodePrivateKey(p.GetPrivKey())
+	privKey, err := activitypub.DecodePrivateKey(privateKey)
 	if err != nil {
 		return err
 	}
-	signer := httpsig.NewSigner(p.PublicKey.ID, privKey, httpsig.RSASHA256, []string{"(request-target)", "date", "host", "digest"})
+	signer := httpsig.NewSigner(keyID, privKey, httpsig.RSASHA256, []string{"(request-target)", "date", "host", "digest"})
 	err = signer.SignSigHeader(r)
 	if err != nil {
 		log.Error("Can't sign: %v", err)
@@ -797,7 +803,7 @@ func makeActivityPost(hostName string, p *activitystreams.Person, url string, m 
 		}
 	}
 
-	resp, err := activityPubClient().Do(r)
+	resp, err := activityPubHTTPClient.Do(r)
 	if err != nil {
 		return err
 	}
@@ -812,6 +818,10 @@ func makeActivityPost(hostName string, p *activitystreams.Person, url string, m 
 	if debugging {
 		log.Info("Status  : %s", resp.Status)
 		log.Info("Response: %s", body)
+	}
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("remote returned %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 
 	return nil

@@ -444,6 +444,9 @@ func Initialize(apper Apper, debug bool) (*App, error) {
 
 	initActivityPub(apper.App())
 
+	log.Info("Starting federation delivery queue...")
+	startFederationDeliveryQueue(apper.App())
+
 	if apper.App().cfg.Email.Enabled() {
 		log.Info("Starting publish jobs queue...")
 		go startPublishJobsQueue(apper.App())
@@ -1012,7 +1015,7 @@ func connectToDatabase(app *App) {
 		log.Error("%s", err)
 		os.Exit(1)
 	}
-	app.db = &datastore{DB: db, driverName: app.cfg.Database.Type}
+	app.db = &datastore{DB: db, driverName: app.cfg.Database.Type, app: app}
 }
 
 func shutdown(app *App) {

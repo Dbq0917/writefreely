@@ -154,6 +154,7 @@ type writestore interface {
 type datastore struct {
 	*sql.DB
 	driverName string
+	app        *App
 
 	useSpencerRegex bool
 }
@@ -2624,6 +2625,16 @@ func (db *datastore) SetCollectionAttribute(id int64, attr, v string) error {
 
 // DeleteAccount will delete the entire account for userID
 func (db *datastore) DeleteAccount(userID int64) error {
+	// Build federated deletes before removing any of the rows they reference.
+	// They're queued in the same transaction as the local deletion below, so
+	// the account is never deleted without a durable record of the activities
+	// that still need to be delivered.
+	federationJobs, err := db.federationDeleteJobs(userID)
+	if err != nil {
+		log.Error("Unable to prepare federated deletes: %v", err)
+		return err
+	}
+
 	// Get all collections
 	rows, err := db.Query("SELECT id, alias FROM collections WHERE owner_id = ?", userID)
 	if err != nil {
@@ -2692,8 +2703,6 @@ func (db *datastore) DeleteAccount(userID int64) error {
 		rs, _ = res.RowsAffected()
 		log.Info("Deleted %d for %s from collectionkeys", rs, c.Alias)
 
-		// TODO: federate delete collection
-
 		// Remove remote follows
 		res, err = t.Exec("DELETE FROM remotefollows WHERE collection_id = ?", c.ID)
 		if err != nil {
@@ -2736,8 +2745,6 @@ func (db *datastore) DeleteAccount(userID int64) error {
 	log.Info("Deleted %d from oauth_users", rs)
 
 	// Delete posts
-	// TODO: should maybe get each row so we can federate a delete
-	// if so needs to be outside of transaction like collections
 	res, err = t.Exec("DELETE FROM posts WHERE owner_id = ?", userID)
 	if err != nil {
 		t.Rollback()
@@ -2777,6 +2784,17 @@ func (db *datastore) DeleteAccount(userID int64) error {
 	rs, _ = res.RowsAffected()
 	log.Info("Deleted %d from users", rs)
 
+	// Persist federated Delete activities before committing the local
+	// deletion. If this fails, the whole deletion is rolled back.
+	for _, job := range federationJobs {
+		err = db.InsertFederationDelivery(t, job.KeyID, job.PrivateKey, job.Inbox, job.Payload)
+		if err != nil {
+			t.Rollback()
+			log.Error("Unable to queue federated delete for %s: %v", job.Inbox, err)
+			return err
+		}
+	}
+
 	// Commit all changes to the database
 	err = t.Commit()
 	if err != nil {
@@ -2785,7 +2803,10 @@ func (db *datastore) DeleteAccount(userID int64) error {
 		return err
 	}
 
-	// TODO: federate delete actor
+	if len(federationJobs) > 0 {
+		log.Info("Queued %d federated delete deliveries.", len(federationJobs))
+		kickFederationDeliveryQueue(db.app)
+	}
 
 	return nil
 }
