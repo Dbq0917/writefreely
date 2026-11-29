@@ -166,7 +166,7 @@ func handleImport(app *App, u *User, w http.ResponseWriter, r *http.Request) err
 
 		// Federate post, if necessary
 		if app.cfg.App.Federation && coll.ID > 0 {
-			go federatePost(
+			if err := federatePost(
 				app,
 				&PublicPost{
 					Post: rp,
@@ -176,7 +176,9 @@ func handleImport(app *App, u *User, w http.ResponseWriter, r *http.Request) err
 				},
 				coll.ID,
 				false,
-			)
+			); err != nil {
+				log.Error("[federation] Unable to queue imported post %s: %v", rp.ID, err)
+			}
 		}
 		filesImported++
 	}

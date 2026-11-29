@@ -451,6 +451,11 @@ func Initialize(apper Apper, debug bool) (*App, error) {
 		log.Info("[jobs] Not starting publish jobs queue: no email provider is configured.")
 	}
 
+	if apper.App().cfg.App.Federation && !apper.App().cfg.App.Private {
+		log.Info("Starting federation delivery queue...")
+		go startFederationQueue(apper.App())
+	}
+
 	// Handle local timeline, if enabled
 	if apper.App().cfg.App.LocalTimeline {
 		log.Info("Initializing local timeline...")

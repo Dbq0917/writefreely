@@ -691,12 +691,11 @@ func newPost(app *App, w http.ResponseWriter, r *http.Request) error {
 	newPost.OwnerName = username
 	newPost.URL = newPost.CanonicalURL(app.cfg.App.Host)
 
-	// Write success now
-	response := impart.WriteSuccess(w, newPost, http.StatusCreated)
-
 	if newPost.Collection != nil {
 		if !app.cfg.App.Private && app.cfg.App.Federation && !newPost.Created.After(time.Now()) {
-			go federatePost(app, newPost, newPost.Collection.ID, false)
+			if err := federatePost(app, newPost, newPost.Collection.ID, false); err != nil {
+				log.Error("[federation] Unable to queue new post %s: %v", newPost.ID, err)
+			}
 		}
 		if app.cfg.Email.Enabled() && newPost.Collection.EmailSubsEnabled() {
 			go app.db.InsertJob(&PostJob{
@@ -707,6 +706,8 @@ func newPost(app *App, w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
+	// Write success now
+	response := impart.WriteSuccess(w, newPost, http.StatusCreated)
 	return response
 }
 
@@ -814,7 +815,9 @@ func existingPost(app *App, w http.ResponseWriter, r *http.Request) error {
 		if err == nil && !app.cfg.App.Private && app.cfg.App.Federation {
 			coll.hostName = app.cfg.App.Host
 			pRes.Collection = &CollectionObj{Collection: *coll}
-			go federatePost(app, pRes, pRes.Collection.ID, true)
+			if err := federatePost(app, pRes, pRes.Collection.ID, true); err != nil {
+				log.Error("[federation] Unable to queue updated post %s: %v", pRes.ID, err)
+			}
 		}
 	}
 
@@ -953,7 +956,9 @@ func deletePost(app *App, w http.ResponseWriter, r *http.Request) error {
 		t.Commit()
 	}
 	if coll != nil && !app.cfg.App.Private && app.cfg.App.Federation {
-		go deleteFederatedPost(app, pp, collID.Int64)
+		if err := deleteFederatedPost(app, pp, collID.Int64); err != nil {
+			log.Error("[federation] Unable to queue deletion for post %s: %v", pp.ID, err)
+		}
 	}
 
 	return impart.HTTPError{Status: http.StatusNoContent}
@@ -1011,7 +1016,9 @@ func addPost(app *App, w http.ResponseWriter, r *http.Request) error {
 		if !app.cfg.App.Private && app.cfg.App.Federation {
 			if !pRes.Post.Created.After(time.Now()) {
 				pRes.Post.Collection.hostName = app.cfg.App.Host
-				go federatePost(app, pRes.Post, pRes.Post.Collection.ID, false)
+				if err := federatePost(app, pRes.Post, pRes.Post.Collection.ID, false); err != nil {
+					log.Error("[federation] Unable to queue claimed post %s: %v", pRes.Post.ID, err)
+				}
 			}
 		}
 		if app.cfg.Email.Enabled() && pRes.Post.Collection.EmailSubsEnabled() {

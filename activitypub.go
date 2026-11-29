@@ -105,7 +105,13 @@ func (ru *RemoteUser) AsPerson() *activitystreams.Person {
 	}
 }
 
+var activityPubHTTPClient = newActivityPubClient()
+
 func activityPubClient() *http.Client {
+	return activityPubHTTPClient
+}
+
+func newActivityPubClient() *http.Client {
 	// Validate the resolved IP of every connection (including redirects) at
 	// dial time via safeDialContext.
 	return &http.Client{
@@ -760,9 +766,9 @@ func handleFetchCollectionInbox(app *App, w http.ResponseWriter, r *http.Request
 
 func makeActivityPost(hostName string, p *activitystreams.Person, url string, m interface{}) error {
 	if url == "" {
-        log.Error("Target POST URL is empty! Person: %+v, Activity: %+v", p, m)
-        return fmt.Errorf("target POST URL is empty")
-    }
+		log.Error("Target POST URL is empty! Person: %+v, Activity: %+v", p, m)
+		return fmt.Errorf("target POST URL is empty")
+	}
 
 	log.Info("POST %s", url)
 	b, err := json.Marshal(m)
@@ -785,7 +791,7 @@ func makeActivityPost(hostName string, p *activitystreams.Person, url string, m 
 	signer := httpsig.NewSigner(p.PublicKey.ID, privKey, httpsig.RSASHA256, []string{"(request-target)", "date", "host", "digest"})
 	err = signer.SignSigHeader(r)
 	if err != nil {
-		log.Error("Can't sign: %v", err)
+		return fmt.Errorf("sign ActivityPub request: %v", err)
 	}
 
 	if debugging {
@@ -797,13 +803,14 @@ func makeActivityPost(hostName string, p *activitystreams.Person, url string, m 
 		}
 	}
 
-	resp, err := activityPubClient().Do(r)
+	resp, err := activityPubHTTPClient.Do(r)
 	if err != nil {
 		return err
 	}
-	if resp != nil && resp.Body != nil {
-		defer resp.Body.Close()
+	if resp == nil {
+		return fmt.Errorf("remote inbox %s returned no response", url)
 	}
+	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -812,6 +819,9 @@ func makeActivityPost(hostName string, p *activitystreams.Person, url string, m 
 	if debugging {
 		log.Info("Status  : %s", resp.Status)
 		log.Info("Response: %s", body)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("remote inbox %s returned %s: %s", url, resp.Status, truncateFederationError(string(body)))
 	}
 
 	return nil
@@ -881,7 +891,7 @@ func resolveIRI(hostName, url string) ([]byte, error) {
 		}
 	}
 
-	resp, err := activityPubClient().Do(r)
+	resp, err := activityPubHTTPClient.Do(r)
 	if err != nil {
 		return nil, err
 	}
@@ -906,8 +916,6 @@ func deleteFederatedPost(app *App, p *PublicPost, collID int64) error {
 		log.Info("Deleting federated post!")
 	}
 	p.Collection.hostName = app.cfg.App.Host
-	actor := p.Collection.PersonObject(collID)
-	na := p.ActivityObject(app)
 
 	// Add followers
 	p.Collection.ID = collID
@@ -930,20 +938,14 @@ func deleteFederatedPost(app *App, p *PublicPost, collID int64) error {
 		}
 	}
 
-	for si, instFolls := range inboxes {
-		na.CC = []string{}
-		na.CC = append(na.CC, instFolls...)
-		da := activitystreams.NewDeleteActivity(na)
-		// Make the ID unique to ensure it works in Pleroma
-		// See: https://git.pleroma.social/pleroma/pleroma/issues/1481
-		da.ID += "#Delete"
-
-		err = makeActivityPost(app.cfg.App.Host, actor, si, da)
-		if err != nil {
-			log.Error("Couldn't delete post! %v", err)
-		}
+	deliveries := make([]*federationDelivery, 0, len(inboxes))
+	for inbox, recipients := range inboxes {
+		deliveries = append(deliveries, &federationDelivery{
+			inbox:    inbox,
+			activity: federationDeleteActivity(app, p, recipients),
+		})
 	}
-	return nil
+	return enqueueFederationDeliveries(app, p.ID, collID, deliveries)
 }
 
 func federatePost(app *App, p *PublicPost, collID int64, isUpdate bool) error {
@@ -964,9 +966,6 @@ func federatePost(app *App, p *PublicPost, collID int64, isUpdate bool) error {
 			log.Info("Federating new post!")
 		}
 	}
-
-	actor := p.Collection.PersonObject(collID)
-	na := p.ActivityObject(app)
 
 	// Add followers
 	p.Collection.ID = collID
@@ -992,63 +991,44 @@ func federatePost(app *App, p *PublicPost, collID int64, isUpdate bool) error {
 		}
 	}
 
-	var activity *activitystreams.Activity
-	// for each one of the shared inboxes
-	for si, instFolls := range inboxes {
-		// add all followers from that instance
-		// to the CC field
-		na.CC = []string{}
-		na.CC = append(na.CC, instFolls...)
-		// create a new "Create" activity
-		// with our article as object
-		label := "Create"
-		if isUpdate {
-			label = "Update"
-			na.Updated = &p.Updated
-			activity = activitystreams.NewUpdateActivity(na)
-		} else {
-			activity = activitystreams.NewCreateActivity(na)
-			activity.To = na.To
-			activity.CC = na.CC
-		}
-		// and post it to that sharedInbox
+	deliveries := make([]*federationDelivery, 0, len(inboxes))
+	deliveryInboxes := make(map[string]bool, len(inboxes))
+	for inbox, recipients := range inboxes {
+		activity := federationActivity(app, p, isUpdate, recipients)
 		if debugging {
+			label := "Create"
+			if isUpdate {
+				label = "Update"
+			}
 			logOutgoingActivity(label, activity)
 		}
-		err = makeActivityPost(app.cfg.App.Host, actor, si, activity)
-		if err != nil {
-			log.Error("Couldn't post! %v", err)
-		}
+		deliveries = append(deliveries, &federationDelivery{
+			inbox:    inbox,
+			activity: activity,
+		})
+		deliveryInboxes[inbox] = true
 	}
 
-	// re-create the object so that the CC list gets reset and has
-	// the mentioned users. This might seem wasteful but the code is
-	// cleaner than adding the mentioned users to CC here instead of
-	// in p.ActivityObject()
-	na = p.ActivityObject(app)
+	na := p.ActivityObject(app)
 	for _, tag := range na.Tag {
 		if tag.Type == "Mention" {
-			activity = activitystreams.NewCreateActivity(na)
-			activity.To = na.To
-			activity.CC = na.CC
-			// This here might be redundant in some cases as we might have already
-			// sent this to the sharedInbox of this instance above, but we need too
-			// much logic to catch this at the expense of the odd extra request.
-			// I don't believe we'd ever have too many mentions in a single post that this
-			// could become a burden.
 			remoteUser, err := getRemoteUser(app, tag.HRef)
 			if err != nil {
 				log.Error("Unable to find remote user %s. Skipping: %v", tag.HRef, err)
 				continue
 			}
-			err = makeActivityPost(app.cfg.App.Host, actor, remoteUser.Inbox, activity)
-			if err != nil {
-				log.Error("Couldn't post! %v", err)
+			if deliveryInboxes[remoteUser.Inbox] {
+				continue
 			}
+			deliveries = append(deliveries, &federationDelivery{
+				inbox:    remoteUser.Inbox,
+				activity: federationActivity(app, p, isUpdate, na.CC),
+			})
+			deliveryInboxes[remoteUser.Inbox] = true
 		}
 	}
 
-	return nil
+	return enqueueFederationDeliveries(app, p.ID, collID, deliveries)
 }
 
 func getRemoteUser(app *App, actorID string) (*RemoteUser, error) {
