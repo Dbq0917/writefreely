@@ -318,6 +318,10 @@ func handleConfirmEmailSubscription(app *App, w http.ResponseWriter, r *http.Req
 }
 
 func emailPost(app *App, p *PublicPost, collID int64) error {
+	return emailPostForJob(app, p, collID, 0)
+}
+
+func emailPostForJob(app *App, p *PublicPost, collID int64, jobID int64) error {
 	p.augmentContent()
 
 	// Do some shortcode replacement.
@@ -448,8 +452,65 @@ Sent to %recipient.to%. Unsubscribe: ` + p.Collection.CanonicalURL() + `email/un
 
 	m.SetHTML(html)
 
-	log.Info("[email] Adding %d recipient(s)", len(subs))
-	for _, s := range subs {
+	recipients := subs
+	recipientStates := map[string]string{}
+	if jobID > 0 {
+		err = app.db.InitializeJobRecipients(jobID, subs)
+		if err != nil {
+			log.Error("Unable to initialize publish job recipients: %v", err)
+			return err
+		}
+
+		states, err := app.db.GetJobRecipients(jobID)
+		if err != nil {
+			log.Error("Unable to get publish job recipients: %v", err)
+			return err
+		}
+		for _, state := range states {
+			recipientStates[state.SubscriberID] = state.Status
+		}
+
+		recipients = make([]*EmailSubscriber, 0, len(subs))
+		for _, s := range subs {
+			status, tracked := recipientStates[s.ID]
+			if !tracked {
+				// The recipient snapshot was taken on an earlier attempt.
+				// A subscriber added since then must not receive an old post.
+				continue
+			}
+			if status == publishJobRecipientSent || status == publishJobRecipientSkipped {
+				continue
+			}
+			recipients = append(recipients, s)
+		}
+
+		subsByID := make(map[string]*EmailSubscriber, len(subs))
+		for _, s := range subs {
+			subsByID[s.ID] = s
+		}
+		for _, state := range states {
+			if state.Status == publishJobRecipientSent || state.Status == publishJobRecipientSkipped {
+				continue
+			}
+			if _, ok := subsByID[state.SubscriberID]; ok {
+				continue
+			}
+			err = app.db.MarkJobRecipientSkipped(jobID, state.SubscriberID)
+			if err != nil {
+				log.Error("Unable to mark publish job recipient %s as skipped: %v", state.SubscriberID, err)
+				return err
+			}
+		}
+	}
+
+	if len(recipients) == 0 {
+		log.Info("[email] No recipients left to notify")
+		return nil
+	}
+
+	log.Info("[email] Adding %d recipient(s)", len(recipients))
+	addFailures := 0
+	for _, s := range recipients {
 		e := s.FinalEmail(app.keys)
 		log.Info("[email] Adding %s", e)
 		err = m.AddRecipientAndVariables(e, map[string]string{
@@ -459,12 +520,40 @@ Sent to %recipient.to%. Unsubscribe: ` + p.Collection.CanonicalURL() + `email/un
 		})
 		if err != nil {
 			log.Error("Unable to add receipient %s: %s", e, err)
+			addFailures++
+			if jobID > 0 {
+				if stateErr := app.db.MarkJobRecipientFailed(jobID, s.ID, err.Error()); stateErr != nil {
+					log.Error("Unable to record recipient failure for %s: %v", s.ID, stateErr)
+				}
+			}
 		}
 	}
 
-	err = mlr.Send(m)
-	log.Info("[email] Email sent")
-	if err != nil {
+	results := mlr.SendWithResults(m)
+	sentCount := 0
+	sendFailures := 0
+	for _, result := range results {
+		subscriberID := result.Vars["id"]
+		if result.Err != nil {
+			sendFailures++
+			if jobID > 0 && subscriberID != "" {
+				if stateErr := app.db.MarkJobRecipientFailed(jobID, subscriberID, result.Err.Error()); stateErr != nil {
+					log.Error("Unable to record recipient failure for %s: %v", subscriberID, stateErr)
+				}
+			}
+			continue
+		}
+		sentCount++
+		if jobID > 0 && subscriberID != "" {
+			if stateErr := app.db.MarkJobRecipientSent(jobID, subscriberID); stateErr != nil {
+				log.Error("Unable to record recipient delivery for %s: %v", subscriberID, stateErr)
+				return stateErr
+			}
+		}
+	}
+	log.Info("[email] Email sent to %d recipient(s)", sentCount)
+	if addFailures > 0 || sendFailures > 0 {
+		err = fmt.Errorf("%d recipient(s) could not be prepared and %d could not be sent", addFailures, sendFailures)
 		log.Error("Unable to send post email: %v", err)
 		return err
 	}

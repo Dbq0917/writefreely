@@ -30,8 +30,9 @@ type (
 
 	// Message holds the email contents and metadata for the preferred mailing provider.
 	Message struct {
-		mgMsg   *mailgun.Message
-		smtpMsg *SmtpMessage
+		mgMsg      *mailgun.Message
+		smtpMsg    *SmtpMessage
+		recipients []Recipient
 	}
 
 	SmtpMessage struct {
@@ -46,6 +47,13 @@ type (
 	Recipient struct {
 		email string
 		vars  map[string]string
+	}
+
+	// SendResult reports the outcome for one recipient.
+	SendResult struct {
+		Email string
+		Vars  map[string]string
+		Err   error
 	}
 )
 
@@ -85,7 +93,10 @@ func New(eCfg config.EmailCfg) (*Mailer, error) {
 
 // NewMessage creates a new Message from the given parameters.
 func (m *Mailer) NewMessage(from, subject, text string, to ...string) (*Message, error) {
-	msg := &Message{}
+	msg := &Message{recipients: make([]Recipient, 0, len(to))}
+	for _, r := range to {
+		msg.recipients = append(msg.recipients, Recipient{r, make(map[string]string)})
+	}
 	if m.mailGun != nil {
 		msg.mgMsg = m.mailGun.NewMessage(from, subject, text, to...)
 	} else if m.smtp != nil {
@@ -130,6 +141,7 @@ func (m *Message) AddTag(tag string) {
 
 func (m *Message) AddRecipientAndVariables(r string, vars map[string]string) error {
 	if m.smtpMsg != nil {
+		m.recipients = append(m.recipients, Recipient{r, vars})
 		m.smtpMsg.recipients = append(m.smtpMsg.recipients, Recipient{r, vars})
 		return nil
 	} else {
@@ -137,18 +149,49 @@ func (m *Message) AddRecipientAndVariables(r string, vars map[string]string) err
 		for k, v := range vars {
 			varsInterfaces[k] = v
 		}
-		return m.mgMsg.AddRecipientAndVariables(r, varsInterfaces)
+		err := m.mgMsg.AddRecipientAndVariables(r, varsInterfaces)
+		if err != nil {
+			return err
+		}
+		m.recipients = append(m.recipients, Recipient{r, vars})
+		return nil
 	}
 }
 
 // Send sends the given message via the preferred provider.
 func (m *Mailer) Send(msg *Message) error {
+	results := m.SendWithResults(msg)
+	var sendErr error
+	sent := false
+	for _, result := range results {
+		if result.Err == nil {
+			sent = true
+		} else {
+			sendErr = result.Err
+		}
+	}
+	if len(results) > 0 && !sent {
+		return sendErr
+	}
+	return nil
+}
+
+// SendWithResults sends the given message and reports the outcome for each
+// recipient when the provider supports it. SMTP delivery is attempted per
+// recipient, so a failure for one address doesn't erase the result of another.
+func (m *Mailer) SendWithResults(msg *Message) []SendResult {
 	if m.smtp != nil {
+		if msg.smtpMsg == nil {
+			return nil
+		}
+		results := make([]SendResult, 0, len(msg.smtpMsg.recipients))
 		client, err := m.smtp.Connect()
 		if err != nil {
-			return err
+			for _, r := range msg.smtpMsg.recipients {
+				results = append(results, SendResult{Email: r.email, Vars: r.vars, Err: err})
+			}
+			return results
 		}
-		emailSent := false
 		for _, r := range msg.smtpMsg.recipients {
 			customMsg := mail.NewMSG()
 			customMsg.SetFrom(msg.smtpMsg.from)
@@ -170,22 +213,19 @@ func (m *Mailer) Send(msg *Message) error {
 			if e == nil {
 				e = customMsg.Send(client)
 			}
-			if e == nil {
-				emailSent = true
-			} else {
+			if e != nil {
 				log.Error("Unable to send email to %s: %v", r.email, e)
-				err = e
 			}
+			results = append(results, SendResult{Email: r.email, Vars: r.vars, Err: e})
 		}
-		if !emailSent {
-			// only send an error if no email could be sent (to avoid retry of successfully sent emails)
-			return err
-		}
+		return results
 	} else if m.mailGun != nil {
 		_, _, err := m.mailGun.Send(msg.mgMsg)
-		if err != nil {
-			return err
+		results := make([]SendResult, 0, len(msg.recipients))
+		for _, r := range msg.recipients {
+			results = append(results, SendResult{Email: r.email, Vars: r.vars, Err: err})
 		}
+		return results
 	}
 	return nil
 }

@@ -3440,7 +3440,8 @@ func (db *datastore) IsSubscriberConfirmed(email string) bool {
 }
 
 func (db *datastore) InsertJob(j *PostJob) error {
-	res, err := db.Exec("INSERT INTO publishjobs (post_id, action, delay) VALUES (?, ?, ?)", j.PostID, j.Action, j.Delay)
+	nextAttempt := db.dateAdd(int(j.Delay), "MINUTE")
+	res, err := db.Exec("INSERT INTO publishjobs (post_id, action, delay, status, attempts, next_attempt) VALUES (?, ?, ?, ?, 0, "+nextAttempt+")", j.PostID, j.Action, j.Delay, publishJobStatusPending)
 	if err != nil {
 		return err
 	}
@@ -3453,7 +3454,8 @@ func (db *datastore) InsertJob(j *PostJob) error {
 }
 
 func (db *datastore) UpdateJobForPost(postID string, delay int64) error {
-	_, err := db.Exec("UPDATE publishjobs SET delay = ? WHERE post_id = ?", delay, postID)
+	nextAttempt := db.dateAdd(int(delay), "MINUTE")
+	_, err := db.Exec("UPDATE publishjobs SET delay = ?, status = ?, attempts = 0, next_attempt = "+nextAttempt+", last_error = NULL WHERE post_id = ?", delay, publishJobStatusPending, postID)
 	if err != nil {
 		return fmt.Errorf("Unable to update publish job: %s", err)
 	}
@@ -3462,7 +3464,21 @@ func (db *datastore) UpdateJobForPost(postID string, delay int64) error {
 }
 
 func (db *datastore) DeleteJob(id int64) error {
-	_, err := db.Exec("DELETE FROM publishjobs WHERE id = ?", id)
+	t, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	_, err = t.Exec("DELETE FROM publishjobrecipients WHERE job_id = ?", id)
+	if err != nil {
+		t.Rollback()
+		return err
+	}
+	_, err = t.Exec("DELETE FROM publishjobs WHERE id = ?", id)
+	if err != nil {
+		t.Rollback()
+		return err
+	}
+	err = t.Commit()
 	if err != nil {
 		return err
 	}
@@ -3471,7 +3487,21 @@ func (db *datastore) DeleteJob(id int64) error {
 }
 
 func (db *datastore) DeleteJobByPost(postID string) error {
-	_, err := db.Exec("DELETE FROM publishjobs WHERE post_id = ?", postID)
+	t, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	_, err = t.Exec("DELETE FROM publishjobrecipients WHERE job_id IN (SELECT id FROM publishjobs WHERE post_id = ?)", postID)
+	if err != nil {
+		t.Rollback()
+		return err
+	}
+	_, err = t.Exec("DELETE FROM publishjobs WHERE post_id = ?", postID)
+	if err != nil {
+		t.Rollback()
+		return err
+	}
+	err = t.Commit()
 	if err != nil {
 		return err
 	}
@@ -3480,16 +3510,11 @@ func (db *datastore) DeleteJobByPost(postID string) error {
 }
 
 func (db *datastore) GetJobsToRun(action string) ([]*PostJob, error) {
-	timeWhere := "created < DATE_SUB(NOW(), INTERVAL delay MINUTE) AND created > DATE_SUB(NOW(), INTERVAL delay + 5 MINUTE)"
-	if db.driverName == driverSQLite {
-		timeWhere = "created < DATETIME('now', '-' || delay || ' MINUTE') AND created > DATETIME('now', '-' || (delay+5) || ' MINUTE')"
-	}
-	rows, err := db.Query(`SELECT pj.id, post_id, action, delay
+	timeWhere := "COALESCE(next_attempt, " + db.now() + ") <= " + db.now()
+	rows, err := db.Query(`SELECT pj.id, post_id, action, delay, attempts
 		FROM publishjobs pj
-		INNER JOIN posts p
-			ON post_id = p.id
-		WHERE action = ? AND `+timeWhere+`
-		ORDER BY created ASC`, action)
+		WHERE action = ? AND status = ? AND `+timeWhere+`
+		ORDER BY COALESCE(next_attempt, `+db.now()+`) ASC, id ASC`, action, publishJobStatusPending)
 	if err != nil {
 		log.Error("Failed selecting from publishjobs: %v", err)
 		return nil, impart.HTTPError{http.StatusInternalServerError, "Couldn't retrieve publish jobs."}
@@ -3499,8 +3524,159 @@ func (db *datastore) GetJobsToRun(action string) ([]*PostJob, error) {
 	jobs := []*PostJob{}
 	for rows.Next() {
 		j := &PostJob{}
-		err = rows.Scan(&j.ID, &j.PostID, &j.Action, &j.Delay)
+		err = rows.Scan(&j.ID, &j.PostID, &j.Action, &j.Delay, &j.Attempts)
+		if err != nil {
+			log.Error("Failed scanning publish job: %v", err)
+			continue
+		}
 		jobs = append(jobs, j)
 	}
+	if err = rows.Err(); err != nil {
+		log.Error("Failed iterating publish jobs: %v", err)
+		return nil, err
+	}
 	return jobs, nil
+}
+
+// FailJob records a failed delivery attempt. It returns true if another
+// attempt has been scheduled, or false when the job has exhausted its attempts
+// and was removed from the queue.
+func (db *datastore) FailJob(id int64, lastErr string, retryDelaySec, maxAttempts int) (bool, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+
+	t, err := db.Begin()
+	if err != nil {
+		return false, err
+	}
+
+	var attempts int
+	err = t.QueryRow("SELECT attempts FROM publishjobs WHERE id = ?", id).Scan(&attempts)
+	switch {
+	case err == sql.ErrNoRows:
+		t.Rollback()
+		return false, nil
+	case err != nil:
+		t.Rollback()
+		return false, err
+	}
+
+	attempts++
+	if attempts >= maxAttempts {
+		_, err = t.Exec("DELETE FROM publishjobrecipients WHERE job_id = ?", id)
+		if err != nil {
+			t.Rollback()
+			return false, err
+		}
+		_, err = t.Exec("DELETE FROM publishjobs WHERE id = ?", id)
+		if err != nil {
+			t.Rollback()
+			return false, err
+		}
+		err = t.Commit()
+		if err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+
+	nextAttempt := db.dateAdd(retryDelaySec, "SECOND")
+	_, err = t.Exec("UPDATE publishjobs SET attempts = ?, next_attempt = "+nextAttempt+", last_error = ? WHERE id = ?", attempts, truncatePublishJobError(lastErr), id)
+	if err != nil {
+		t.Rollback()
+		return false, err
+	}
+
+	err = t.Commit()
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// InitializeJobRecipients snapshots the subscribers a publish job is
+// responsible for on its first delivery attempt. Later attempts reuse that
+// snapshot, so people who subscribe while the job is retrying don't receive an
+// older post.
+func (db *datastore) InitializeJobRecipients(jobID int64, subs []*EmailSubscriber) error {
+	t, err := db.Begin()
+	if err != nil {
+		return err
+	}
+
+	var count int
+	err = t.QueryRow("SELECT COUNT(*) FROM publishjobrecipients WHERE job_id = ?", jobID).Scan(&count)
+	if err != nil {
+		t.Rollback()
+		return err
+	}
+	if count > 0 {
+		err = t.Commit()
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+
+	for _, s := range subs {
+		_, err = t.Exec("INSERT INTO publishjobrecipients (job_id, subscriber_id, status, attempts) VALUES (?, ?, ?, 0)", jobID, s.ID, publishJobRecipientPending)
+		if err != nil && !db.isDuplicateKeyErr(err) {
+			t.Rollback()
+			return err
+		}
+	}
+
+	err = t.Commit()
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func (db *datastore) GetJobRecipients(jobID int64) ([]*PublishJobRecipient, error) {
+	rows, err := db.Query(`SELECT job_id, subscriber_id, status, attempts, last_error
+		FROM publishjobrecipients WHERE job_id = ? ORDER BY id ASC`, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	recipients := []*PublishJobRecipient{}
+	for rows.Next() {
+		r := &PublishJobRecipient{}
+		err = rows.Scan(&r.JobID, &r.SubscriberID, &r.Status, &r.Attempts, &r.LastError)
+		if err != nil {
+			return nil, err
+		}
+		recipients = append(recipients, r)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return recipients, nil
+}
+
+func (db *datastore) MarkJobRecipientSent(jobID int64, subscriberID string) error {
+	_, err := db.Exec(`UPDATE publishjobrecipients
+		SET status = ?, attempts = attempts + 1, sent_at = `+db.now()+`, last_error = NULL
+		WHERE job_id = ? AND subscriber_id = ? AND status <> ?`,
+		publishJobRecipientSent, jobID, subscriberID, publishJobRecipientSent)
+	return err
+}
+
+func (db *datastore) MarkJobRecipientFailed(jobID int64, subscriberID, lastErr string) error {
+	_, err := db.Exec(`UPDATE publishjobrecipients
+		SET attempts = attempts + 1, last_error = ?
+		WHERE job_id = ? AND subscriber_id = ? AND status <> ?`,
+		truncatePublishJobError(lastErr), jobID, subscriberID, publishJobRecipientSent)
+	return err
+}
+
+func (db *datastore) MarkJobRecipientSkipped(jobID int64, subscriberID string) error {
+	_, err := db.Exec(`UPDATE publishjobrecipients
+		SET status = ?, last_error = ?
+		WHERE job_id = ? AND subscriber_id = ? AND status <> ?`,
+		publishJobRecipientSkipped, "subscriber is no longer subscribed", jobID, subscriberID, publishJobRecipientSent)
+	return err
 }
