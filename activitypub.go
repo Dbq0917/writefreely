@@ -105,7 +105,7 @@ func (ru *RemoteUser) AsPerson() *activitystreams.Person {
 	}
 }
 
-func activityPubClient() *http.Client {
+var activityPubClient = func() *http.Client {
 	// Validate the resolved IP of every connection (including redirects) at
 	// dial time via safeDialContext.
 	return &http.Client{
@@ -458,14 +458,17 @@ func handleFetchCollectionInbox(app *App, w http.ResponseWriter, r *http.Request
 			}
 
 			_, followID := f.GetId()
+			followIRI := ""
 			if followID == nil {
 				log.Error("Didn't resolve follow ID")
 			} else {
-				aID := c.FederatedAccount() + "#accept-" + id.GenerateFriendlyRandomString(20)
-				acceptID, err := url.Parse(aID)
-				if err != nil {
-					log.Error("Couldn't parse generated Accept URL '%s': %v", aID, err)
-				}
+				followIRI = followID.String()
+			}
+			aID := c.FederatedAccount() + "#accept-" + id.GenerateFriendlyRandomString(20)
+			acceptID, err := url.Parse(aID)
+			if err != nil {
+				log.Error("Couldn't parse generated Accept URL '%s': %v", aID, err)
+			} else {
 				a.SetId(acceptID)
 			}
 			a.AppendObject(f.Raw())
@@ -490,6 +493,14 @@ func handleFetchCollectionInbox(app *App, w http.ResponseWriter, r *http.Request
 			}
 			fullActor, remoteUser, err = getActor(app, to.String())
 			if err != nil {
+				return err
+			}
+
+			// Persist the follow before responding. The Accept is delivered by
+			// a background worker, so an inbox timeout or restart can't lose
+			// the follower locally.
+			if err := apAddPendingFollow(app, c, fullActor, remoteUser, followIRI, aID); err != nil {
+				log.Error("Couldn't store pending follow: %v", err)
 				return err
 			}
 			responseWritten = true
@@ -657,96 +668,41 @@ func handleFetchCollectionInbox(app *App, w http.ResponseWriter, r *http.Request
 		return nil
 	}
 
-	go func() {
-		if to == nil {
+	if !isFollow {
+		go func() {
+			if to == nil {
+				if debugging {
+					log.Info("No `to` value: likely not needed for this activity type.")
+				}
+				return
+			}
+
+			time.Sleep(2 * time.Second)
+			am, err := a.Serialize()
+			if err != nil {
+				log.Error("Unable to serialize Accept: %v", err)
+				return
+			}
+			am["@context"] = []string{activitystreams.Namespace}
 			if debugging {
-				log.Info("No `to` value: likely not needed for this activity type.")
+				logOutgoingActivity("Accept", am)
 			}
-			return
-		}
 
-		time.Sleep(2 * time.Second)
-		am, err := a.Serialize()
-		if err != nil {
-			log.Error("Unable to serialize Accept: %v", err)
-			return
-		}
-		am["@context"] = []string{activitystreams.Namespace}
-		if debugging {
-			logOutgoingActivity("Accept", am)
-		}
-
-		err = makeActivityPost(app.cfg.App.Host, p, fullActor.Inbox, am)
-		if err != nil {
-			log.Error("Unable to make activity POST: %v", err)
-			return
-		}
-
-		if isFollow {
-			t, err := app.db.Begin()
+			err = makeActivityPost(app.cfg.App.Host, p, fullActor.Inbox, am)
 			if err != nil {
-				log.Error("Unable to start transaction: %v", err)
+				log.Error("Unable to make activity POST: %v", err)
 				return
 			}
 
-			var followerID int64
-
-			if remoteUser != nil {
-				followerID = remoteUser.ID
-			} else {
-				// TODO: use apAddRemoteUser() here, instead!
-				// Add follower locally, since it wasn't found before
-				res, err := t.Exec("INSERT INTO remoteusers (actor_id, inbox, shared_inbox, url) VALUES (?, ?, ?, ?)", fullActor.ID, fullActor.Inbox, fullActor.Endpoints.SharedInbox, fullActor.URL)
+			if isUnfollow {
+				// Remove follower locally
+				_, err = app.db.Exec("DELETE FROM remotefollows WHERE collection_id = ? AND remote_user_id = (SELECT id FROM remoteusers WHERE actor_id = ?)", c.ID, to.String())
 				if err != nil {
-					// if duplicate key, res will be nil and panic on
-					// res.LastInsertId below
-					t.Rollback()
-					log.Error("Couldn't add new remoteuser in DB: %v\n", err)
-					return
-				}
-
-				followerID, err = res.LastInsertId()
-				if err != nil {
-					t.Rollback()
-					log.Error("no lastinsertid for followers, rolling back: %v", err)
-					return
-				}
-
-				// Add in key
-				_, err = t.Exec("INSERT INTO remoteuserkeys (id, remote_user_id, public_key) VALUES (?, ?, ?)", fullActor.PublicKey.ID, followerID, fullActor.PublicKey.PublicKeyPEM)
-				if err != nil {
-					if !app.db.isDuplicateKeyErr(err) {
-						t.Rollback()
-						log.Error("Couldn't add follower keys in DB: %v\n", err)
-						return
-					}
+					log.Error("Couldn't remove follower from DB: %v\n", err)
 				}
 			}
-
-			// Add follow
-			_, err = t.Exec("INSERT INTO remotefollows (collection_id, remote_user_id, created) VALUES (?, ?, "+app.db.now()+")", c.ID, followerID)
-			if err != nil {
-				if !app.db.isDuplicateKeyErr(err) {
-					t.Rollback()
-					log.Error("Couldn't add follower in DB: %v\n", err)
-					return
-				}
-			}
-
-			err = t.Commit()
-			if err != nil {
-				t.Rollback()
-				log.Error("Rolling back after Commit(): %v\n", err)
-				return
-			}
-		} else if isUnfollow {
-			// Remove follower locally
-			_, err = app.db.Exec("DELETE FROM remotefollows WHERE collection_id = ? AND remote_user_id = (SELECT id FROM remoteusers WHERE actor_id = ?)", c.ID, to.String())
-			if err != nil {
-				log.Error("Couldn't remove follower from DB: %v\n", err)
-			}
-		}
-	}()
+		}()
+	}
 
 	if !responseWritten {
 		if debugging {
@@ -760,9 +716,9 @@ func handleFetchCollectionInbox(app *App, w http.ResponseWriter, r *http.Request
 
 func makeActivityPost(hostName string, p *activitystreams.Person, url string, m interface{}) error {
 	if url == "" {
-        log.Error("Target POST URL is empty! Person: %+v, Activity: %+v", p, m)
-        return fmt.Errorf("target POST URL is empty")
-    }
+		log.Error("Target POST URL is empty! Person: %+v, Activity: %+v", p, m)
+		return fmt.Errorf("target POST URL is empty")
+	}
 
 	log.Info("POST %s", url)
 	b, err := json.Marshal(m)
@@ -812,6 +768,9 @@ func makeActivityPost(hostName string, p *activitystreams.Person, url string, m 
 	if debugging {
 		log.Info("Status  : %s", resp.Status)
 		log.Info("Response: %s", body)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("activity POST to %s returned %s", url, resp.Status)
 	}
 
 	return nil

@@ -450,6 +450,7 @@ func Initialize(apper Apper, debug bool) (*App, error) {
 	} else {
 		log.Info("[jobs] Not starting publish jobs queue: no email provider is configured.")
 	}
+	go startActivityPubFollowJobsQueue(apper.App())
 
 	// Handle local timeline, if enabled
 	if apper.App().cfg.App.LocalTimeline {
