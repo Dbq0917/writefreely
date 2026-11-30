@@ -47,6 +47,13 @@ func (db *datastore) typeText() string {
 	return "TEXT"
 }
 
+func (db *datastore) typeLongText() string {
+	if db.driverName == driverSQLite {
+		return "TEXT"
+	}
+	return "LONGTEXT"
+}
+
 func (db *datastore) typeChar(l int) string {
 	if db.driverName == driverSQLite {
 		return "TEXT"
