@@ -2799,6 +2799,13 @@ func (db *datastore) GetAPActorKeys(collectionID int64) ([]byte, []byte) {
 		pub, priv = activitypub.GenerateKeys()
 		_, err = db.Exec("INSERT INTO collectionkeys (collection_id, public_key, private_key) VALUES (?, ?, ?)", collectionID, pub, priv)
 		if err != nil {
+			if db.isDuplicateKeyErr(err) {
+				// Another process generated keys for this collection first; use those.
+				err = db.QueryRow("SELECT public_key, private_key FROM collectionkeys WHERE collection_id = ?", collectionID).Scan(&pub, &priv)
+				if err == nil {
+					return pub, priv
+				}
+			}
 			log.Error("Unable to INSERT new activitypub keypair: %v", err)
 			return nil, nil
 		}

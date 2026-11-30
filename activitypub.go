@@ -813,6 +813,9 @@ func makeActivityPost(hostName string, p *activitystreams.Person, url string, m 
 		log.Info("Status  : %s", resp.Status)
 		log.Info("Response: %s", body)
 	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("POST %s returned %s", url, resp.Status)
+	}
 
 	return nil
 }
@@ -906,7 +909,6 @@ func deleteFederatedPost(app *App, p *PublicPost, collID int64) error {
 		log.Info("Deleting federated post!")
 	}
 	p.Collection.hostName = app.cfg.App.Host
-	actor := p.Collection.PersonObject(collID)
 	na := p.ActivityObject(app)
 
 	// Add followers
@@ -930,6 +932,12 @@ func deleteFederatedPost(app *App, p *PublicPost, collID int64) error {
 		}
 	}
 
+	// Cancel any pending deliveries for this post, so a queued Create or
+	// Update isn't delivered after the Delete.
+	if err := app.db.DeleteAPDeliveriesForPost(p.ID); err != nil {
+		log.Error("Couldn't clear queued deliveries for post %s: %v", p.ID, err)
+	}
+
 	for si, instFolls := range inboxes {
 		na.CC = []string{}
 		na.CC = append(na.CC, instFolls...)
@@ -938,10 +946,7 @@ func deleteFederatedPost(app *App, p *PublicPost, collID int64) error {
 		// See: https://git.pleroma.social/pleroma/pleroma/issues/1481
 		da.ID += "#Delete"
 
-		err = makeActivityPost(app.cfg.App.Host, actor, si, da)
-		if err != nil {
-			log.Error("Couldn't delete post! %v", err)
-		}
+		enqueueFederatedActivity(app, p.ID, collID, si, da)
 	}
 	return nil
 }
@@ -965,7 +970,6 @@ func federatePost(app *App, p *PublicPost, collID int64, isUpdate bool) error {
 		}
 	}
 
-	actor := p.Collection.PersonObject(collID)
 	na := p.ActivityObject(app)
 
 	// Add followers
@@ -1015,10 +1019,7 @@ func federatePost(app *App, p *PublicPost, collID int64, isUpdate bool) error {
 		if debugging {
 			logOutgoingActivity(label, activity)
 		}
-		err = makeActivityPost(app.cfg.App.Host, actor, si, activity)
-		if err != nil {
-			log.Error("Couldn't post! %v", err)
-		}
+		enqueueFederatedActivity(app, p.ID, collID, si, activity)
 	}
 
 	// re-create the object so that the CC list gets reset and has
@@ -1041,10 +1042,7 @@ func federatePost(app *App, p *PublicPost, collID int64, isUpdate bool) error {
 				log.Error("Unable to find remote user %s. Skipping: %v", tag.HRef, err)
 				continue
 			}
-			err = makeActivityPost(app.cfg.App.Host, actor, remoteUser.Inbox, activity)
-			if err != nil {
-				log.Error("Couldn't post! %v", err)
-			}
+			enqueueFederatedActivity(app, p.ID, collID, remoteUser.Inbox, activity)
 		}
 	}
 
