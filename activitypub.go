@@ -55,6 +55,18 @@ var (
 
 var instanceColl *Collection
 
+// apDialContext validates outbound ActivityPub connections. It's a variable
+// so tests can allow loopback addresses.
+var apDialContext = safeDialContext
+
+// Follow Accept delivery happens in a background task so a slow or
+// unreachable remote inbox never blocks our inbox response. These are
+// variables so tests can shorten the retry cycle.
+var (
+	followAcceptDeliveryAttempts = 6
+	followAcceptRetryDelay       = 2 * time.Second
+)
+
 func initActivityPub(app *App) {
 	ur, _ := url.Parse(app.cfg.App.Host)
 	instanceColl = &Collection{
@@ -111,7 +123,7 @@ func activityPubClient() *http.Client {
 	return &http.Client{
 		Timeout: 15 * time.Second,
 		Transport: &http.Transport{
-			DialContext: safeDialContext,
+			DialContext: apDialContext,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
@@ -657,6 +669,15 @@ func handleFetchCollectionInbox(app *App, w http.ResponseWriter, r *http.Request
 		return nil
 	}
 
+	// Record new follows locally right away, so the relationship isn't lost
+	// if the Accept delivery fails or the process restarts in between. The
+	// Accept itself is delivered by the background task below.
+	if isFollow {
+		if err := recordFollower(app, c, fullActor, remoteUser); err != nil {
+			log.Error("Couldn't record follower in DB: %v", err)
+		}
+	}
+
 	go func() {
 		if to == nil {
 			if debugging {
@@ -665,7 +686,6 @@ func handleFetchCollectionInbox(app *App, w http.ResponseWriter, r *http.Request
 			return
 		}
 
-		time.Sleep(2 * time.Second)
 		am, err := a.Serialize()
 		if err != nil {
 			log.Error("Unable to serialize Accept: %v", err)
@@ -676,70 +696,13 @@ func handleFetchCollectionInbox(app *App, w http.ResponseWriter, r *http.Request
 			logOutgoingActivity("Accept", am)
 		}
 
-		err = makeActivityPost(app.cfg.App.Host, p, fullActor.Inbox, am)
+		err = deliverAccept(app.cfg.App.Host, p, fullActor.Inbox, am)
 		if err != nil {
-			log.Error("Unable to make activity POST: %v", err)
+			log.Error("Unable to deliver Accept: %v", err)
 			return
 		}
 
-		if isFollow {
-			t, err := app.db.Begin()
-			if err != nil {
-				log.Error("Unable to start transaction: %v", err)
-				return
-			}
-
-			var followerID int64
-
-			if remoteUser != nil {
-				followerID = remoteUser.ID
-			} else {
-				// TODO: use apAddRemoteUser() here, instead!
-				// Add follower locally, since it wasn't found before
-				res, err := t.Exec("INSERT INTO remoteusers (actor_id, inbox, shared_inbox, url) VALUES (?, ?, ?, ?)", fullActor.ID, fullActor.Inbox, fullActor.Endpoints.SharedInbox, fullActor.URL)
-				if err != nil {
-					// if duplicate key, res will be nil and panic on
-					// res.LastInsertId below
-					t.Rollback()
-					log.Error("Couldn't add new remoteuser in DB: %v\n", err)
-					return
-				}
-
-				followerID, err = res.LastInsertId()
-				if err != nil {
-					t.Rollback()
-					log.Error("no lastinsertid for followers, rolling back: %v", err)
-					return
-				}
-
-				// Add in key
-				_, err = t.Exec("INSERT INTO remoteuserkeys (id, remote_user_id, public_key) VALUES (?, ?, ?)", fullActor.PublicKey.ID, followerID, fullActor.PublicKey.PublicKeyPEM)
-				if err != nil {
-					if !app.db.isDuplicateKeyErr(err) {
-						t.Rollback()
-						log.Error("Couldn't add follower keys in DB: %v\n", err)
-						return
-					}
-				}
-			}
-
-			// Add follow
-			_, err = t.Exec("INSERT INTO remotefollows (collection_id, remote_user_id, created) VALUES (?, ?, "+app.db.now()+")", c.ID, followerID)
-			if err != nil {
-				if !app.db.isDuplicateKeyErr(err) {
-					t.Rollback()
-					log.Error("Couldn't add follower in DB: %v\n", err)
-					return
-				}
-			}
-
-			err = t.Commit()
-			if err != nil {
-				t.Rollback()
-				log.Error("Rolling back after Commit(): %v\n", err)
-				return
-			}
-		} else if isUnfollow {
+		if isUnfollow {
 			// Remove follower locally
 			_, err = app.db.Exec("DELETE FROM remotefollows WHERE collection_id = ? AND remote_user_id = (SELECT id FROM remoteusers WHERE actor_id = ?)", c.ID, to.String())
 			if err != nil {
@@ -760,9 +723,9 @@ func handleFetchCollectionInbox(app *App, w http.ResponseWriter, r *http.Request
 
 func makeActivityPost(hostName string, p *activitystreams.Person, url string, m interface{}) error {
 	if url == "" {
-        log.Error("Target POST URL is empty! Person: %+v, Activity: %+v", p, m)
-        return fmt.Errorf("target POST URL is empty")
-    }
+		log.Error("Target POST URL is empty! Person: %+v, Activity: %+v", p, m)
+		return fmt.Errorf("target POST URL is empty")
+	}
 
 	log.Info("POST %s", url)
 	b, err := json.Marshal(m)
@@ -814,7 +777,27 @@ func makeActivityPost(hostName string, p *activitystreams.Person, url string, m 
 		log.Info("Response: %s", body)
 	}
 
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("activity POST to %s returned status %s", url, resp.Status)
+	}
+
 	return nil
+}
+
+// deliverAccept POSTs an Accept activity to the given inbox, retrying on
+// failure. It runs in a background task, so a slow or unreachable remote
+// server never blocks the inbox response.
+func deliverAccept(hostName string, p *activitystreams.Person, inbox string, am map[string]interface{}) error {
+	var err error
+	for attempt := 1; attempt <= followAcceptDeliveryAttempts; attempt++ {
+		time.Sleep(followAcceptRetryDelay)
+		err = makeActivityPost(hostName, p, inbox, am)
+		if err == nil {
+			return nil
+		}
+		log.Error("Unable to make activity POST (attempt %d/%d): %v", attempt, followAcceptDeliveryAttempts, err)
+	}
+	return err
 }
 
 // isPublicIRI reports whether iri is an http(s) URL whose host resolves

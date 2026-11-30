@@ -48,3 +48,65 @@ func apAddRemoteUser(app *App, t *sql.Tx, fullActor *activitystreams.Person) (in
 
 	return remoteUserID, nil
 }
+
+// recordFollower persists a remote follow relationship locally. It's safe to
+// call multiple times for the same follow: the remotefollows primary key
+// prevents duplicate records.
+func recordFollower(app *App, c *Collection, fullActor *activitystreams.Person, remoteUser *RemoteUser) error {
+	t, err := app.db.Begin()
+	if err != nil {
+		return fmt.Errorf("unable to start transaction: %v", err)
+	}
+
+	var followerID int64
+
+	if remoteUser != nil {
+		followerID = remoteUser.ID
+	} else {
+		// Add follower locally, since it wasn't found before
+		res, err := t.Exec("INSERT INTO remoteusers (actor_id, inbox, shared_inbox, url) VALUES (?, ?, ?, ?)", fullActor.ID, fullActor.Inbox, fullActor.Endpoints.SharedInbox, fullActor.URL)
+		if err != nil {
+			t.Rollback()
+			if app.db.isDuplicateKeyErr(err) {
+				// Another request recorded this actor first; use the
+				// existing row instead of failing the follow.
+				if ru, gErr := getRemoteUser(app, fullActor.ID); gErr == nil {
+					return recordFollower(app, c, fullActor, ru)
+				}
+			}
+			return fmt.Errorf("couldn't add new remoteuser in DB: %v", err)
+		}
+
+		followerID, err = res.LastInsertId()
+		if err != nil {
+			t.Rollback()
+			return fmt.Errorf("no lastinsertid for followers, rolling back: %v", err)
+		}
+
+		// Add in key
+		_, err = t.Exec("INSERT INTO remoteuserkeys (id, remote_user_id, public_key) VALUES (?, ?, ?)", fullActor.PublicKey.ID, followerID, fullActor.PublicKey.PublicKeyPEM)
+		if err != nil {
+			if !app.db.isDuplicateKeyErr(err) {
+				t.Rollback()
+				return fmt.Errorf("couldn't add follower keys in DB: %v", err)
+			}
+		}
+	}
+
+	// Add follow
+	_, err = t.Exec("INSERT INTO remotefollows (collection_id, remote_user_id, created) VALUES (?, ?, "+app.db.now()+")", c.ID, followerID)
+	if err != nil {
+		if !app.db.isDuplicateKeyErr(err) {
+			t.Rollback()
+			return fmt.Errorf("couldn't add follower in DB: %v", err)
+		}
+	}
+
+	err = t.Commit()
+	if err != nil {
+		t.Rollback()
+		return fmt.Errorf("rolling back after Commit(): %v", err)
+	}
+
+	return nil
+}
